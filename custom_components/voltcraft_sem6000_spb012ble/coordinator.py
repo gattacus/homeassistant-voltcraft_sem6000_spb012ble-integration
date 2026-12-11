@@ -5,21 +5,21 @@ import logging
 from dataclasses import dataclass
 
 from bleak import BleakClient, BleakGATTCharacteristic
-from bleak.exc import BleakError
-
+from bleak.exc import BleakDeviceNotFoundError, BleakError
+from bleak_retry_connector import establish_connection
+from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
-from homeassistant.helpers.device_registry import format_mac
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo, format_mac
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import COMMAND_UUID, DEVICE_NAME, DOMAIN, NOTIFY_UUID, SCAN_INTERVAL
 from .protocol import (
     Command,
+    LoginMode,
     MeasureNotifyPayload,
     NotifyPayload,
     SwitchModes,
     SwitchNotifyPayload,
-    LoginMode,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -77,6 +77,7 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
             update_interval=SCAN_INTERVAL,
         )
         self.client = client
+        self._address = mac
         self.mac = format_mac(mac)
         self._device_name = device_name
         self._latest_data: VoltcraftData | None = None
@@ -115,8 +116,8 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         This sends a measure command and returns the latest data.
         The actual data update happens asynchronously via a notification handler.
         """
-        try:
-            async with self._command_lock:
+        async with self._command_lock:
+            try:
                 await self._async_ensure_connected()
                 async with asyncio.timeout(5.0):
                     await self.client.write_gatt_char(
@@ -124,16 +125,19 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
                     )
                     # Wait for notification to be processed.
                     await asyncio.sleep(0.5)
-        except Exception as err:
-            await self._async_force_disconnect()
-            raise UpdateFailed(f"Failed to send measure command: {err}") from err
+            except asyncio.CancelledError:
+                await self._async_force_disconnect()
+                raise
+            except Exception as err:
+                await self._async_force_disconnect()
+                raise UpdateFailed(f"Failed to send measure command: {err}") from err
 
-        return self._latest_data
+            return self._latest_data
 
     async def _handle_notify(self, sender: BleakGATTCharacteristic, data: bytearray) -> None:
         """Handle notifications from the device."""
         _LOGGER.debug("Received notification: %s", data.hex())
-        
+
         # Login response payload: status 0 means authenticated; non-zero means rejected.
         if len(data) > 4 and data[2] == Command.LOGIN:
             status = data[4]
@@ -189,11 +193,16 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
         if self.client.is_connected:
             return
 
-        _LOGGER.debug("Reconnecting to Voltcraft device %s", self.mac)
-        await self.client.connect()
+        # The device may now be reachable through a different Bluetooth proxy.
+        ble_device = bluetooth.async_ble_device_from_address(self.hass, self._address)
+        if ble_device is None:
+            raise BleakDeviceNotFoundError(self._address, f"Device {self._address} not found")
+
+        _LOGGER.debug("Reconnecting to Voltcraft device %s", self._address)
+        self.client = await establish_connection(BleakClient, ble_device, self._device_name or self._address)
+        self._latest_data = None
         await self.client.start_notify(NOTIFY_UUID, self._handle_notify)
         await self._async_login()
-        self._latest_data = None
 
     async def _async_force_disconnect(self) -> None:
         """Force a clean BLE state so the next operation reconnects."""
@@ -204,8 +213,8 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
 
     async def async_send_switch_command(self, mode: SwitchModes) -> None:
         """Send a switch command to the device."""
-        try:
-            async with self._command_lock:
+        async with self._command_lock:
+            try:
                 await self._async_ensure_connected()
                 async with asyncio.timeout(5.0):
                     # Some firmware accepts measurements without auth but requires
@@ -228,9 +237,12 @@ class VoltcraftDataUpdateCoordinator(DataUpdateCoordinator[VoltcraftData | None]
                     )
                     await self.client.write_gatt_char(COMMAND_UUID, payload, response=True)
                     await asyncio.sleep(0.5)
-        except Exception as err:
-            await self._async_force_disconnect()
-            _LOGGER.error("Failed to send switch command: %s", err)
-            raise
+            except asyncio.CancelledError:
+                await self._async_force_disconnect()
+                raise
+            except Exception as err:
+                await self._async_force_disconnect()
+                _LOGGER.error("Failed to send switch command: %s", err)
+                raise
 
         await self.async_request_refresh()
